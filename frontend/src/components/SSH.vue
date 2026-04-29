@@ -111,7 +111,7 @@
           
           <button 
             class="btn btn-success" 
-            @click="connect" 
+            @click="handleConnect" 
             :disabled="connecting"
           >
             <span v-if="connecting" class="loading"></span>
@@ -127,9 +127,11 @@
           <span class="connection-info">
             {{ connection.username }}@{{ connection.host }}:{{ connection.port }}
           </span>
-          <button class="btn btn-danger small" @click="disconnect">断开连接</button>
+          <button class="btn btn-danger small" @click="handleDisconnect">断开连接</button>
         </div>
-        <div ref="terminalRef" class="terminal"></div>
+        <div ref="terminalWrapper" class="terminal-wrapper">
+          <div ref="terminalRef" class="terminal"></div>
+        </div>
       </div>
     </div>
   </div>
@@ -140,6 +142,8 @@ import { Terminal } from 'xterm'
 import { FitAddon } from 'xterm-addon-fit'
 import { io } from 'socket.io-client'
 import axios from 'axios'
+
+const API_BASE = '/api'
 
 export default {
   name: 'SSH',
@@ -164,7 +168,8 @@ export default {
       },
       socket: null,
       terminal: null,
-      fitAddon: null
+      fitAddon: null,
+      token: localStorage.getItem('token')
     }
   },
   mounted() {
@@ -173,32 +178,60 @@ export default {
   },
   beforeUnmount() {
     window.removeEventListener('resize', this.handleResize)
-    if (this.socket) {
-      this.socket.disconnect()
-    }
-    if (this.terminal) {
-      this.terminal.dispose()
-    }
+    this.cleanup()
   },
   methods: {
+    cleanup() {
+      if (this.socket) {
+        try {
+          this.socket.emit('ssh_disconnect')
+          this.socket.disconnect()
+        } catch (e) {
+          console.error('Socket cleanup error:', e)
+        }
+        this.socket = null
+      }
+      
+      if (this.terminal) {
+        try {
+          this.terminal.dispose()
+        } catch (e) {
+          console.error('Terminal dispose error:', e)
+        }
+        this.terminal = null
+      }
+      
+      this.fitAddon = null
+    },
     async loadSavedKeys() {
+      if (!this.token) {
+        console.warn('No token found, skipping key load')
+        return
+      }
+      
       try {
-        const token = localStorage.getItem('token')
-        const response = await axios.get('/api/ssh-keys', {
-          headers: { Authorization: `Bearer ${token}` }
+        const response = await axios.get(`${API_BASE}/ssh-keys`, {
+          headers: { Authorization: `Bearer ${this.token}` }
         })
         this.savedKeys = response.data
       } catch (error) {
-        console.error('加载密钥失败:', error)
+        console.error('加载密钥失败:', error.response || error)
+        if (error.response && error.response.status === 422) {
+          console.error('Token validation failed. Please login again.')
+        }
       }
     },
     async loadKey() {
       if (!this.selectedKey) return
       
+      if (!this.token) {
+        this.connectError = '请先登录'
+        return
+      }
+      
       try {
-        const token = localStorage.getItem('token')
-        const response = await axios.post(`/api/ssh-keys/${this.selectedKey}/connect`, {}, {
-          headers: { Authorization: `Bearer ${token}` }
+        const response = await axios.post(`${API_BASE}/ssh-keys/${this.selectedKey}/connect`, {}, {
+          headers: { Authorization: `Bearer ${this.token}` }
         })
         
         const data = response.data
@@ -214,10 +247,10 @@ export default {
         }
       } catch (error) {
         console.error('加载密钥失败:', error)
-        this.connectError = '加载密钥失败'
+        this.connectError = '加载密钥失败: ' + (error.response?.data?.msg || error.message)
       }
     },
-    async connect() {
+    async handleConnect() {
       if (!this.connection.host || !this.connection.username) {
         this.connectError = '请填写主机地址和用户名'
         return
@@ -232,7 +265,7 @@ export default {
       this.connectError = ''
       
       try {
-        if (this.saveKeyChecked) {
+        if (this.saveKeyChecked && this.token) {
           await this.saveKey()
         }
         
@@ -258,7 +291,6 @@ export default {
       }
     },
     async saveKey() {
-      const token = localStorage.getItem('token')
       const keyData = {
         name: this.connection.keyName,
         host: this.connection.host,
@@ -274,58 +306,98 @@ export default {
         keyData.passphrase = this.connection.passphrase
       }
       
-      await axios.post('/api/ssh-keys', keyData, {
-        headers: { Authorization: `Bearer ${token}` }
+      await axios.post(`${API_BASE}/ssh-keys`, keyData, {
+        headers: { Authorization: `Bearer ${this.token}` }
       })
       
       await this.loadSavedKeys()
     },
     initSocket() {
-      const token = localStorage.getItem('token')
-      this.socket = io()
+      if (this.socket) {
+        try {
+          this.socket.disconnect()
+        } catch (e) {}
+      }
+      
+      this.socket = io({
+        transports: ['polling', 'websocket'],
+        autoConnect: true,
+        reconnection: true
+      })
       
       this.socket.on('connect', () => {
-        this.socket.emit('authenticate', { token })
+        console.log('Socket connected, authenticating...')
+        if (this.token) {
+          this.socket.emit('authenticate', { token: this.token })
+        }
+      })
+      
+      this.socket.on('disconnect', () => {
+        console.log('Socket disconnected')
+      })
+      
+      this.socket.on('connect_error', (error) => {
+        console.error('Socket connect error:', error)
+        this.connectError = 'Socket连接错误: ' + error.message
+        this.connecting = false
       })
       
       this.socket.on('auth_success', () => {
-        console.log('认证成功')
+        console.log('Socket auth success')
       })
       
       this.socket.on('auth_error', (data) => {
-        this.connectError = data.msg
+        console.error('Socket auth error:', data)
+        this.connectError = data.msg || '认证失败'
         this.connecting = false
       })
       
       this.socket.on('ssh_connected', () => {
+        console.log('SSH connected')
         this.connecting = false
         this.connected = true
-        this.initTerminal()
+        this.$nextTick(() => {
+          this.initTerminal()
+        })
       })
       
       this.socket.on('ssh_error', (data) => {
-        this.connectError = data.msg
+        console.error('SSH error:', data)
+        this.connectError = data.msg || 'SSH连接失败'
         this.connecting = false
-        if (this.socket) {
-          this.socket.disconnect()
-        }
+        this.connected = false
       })
       
       this.socket.on('ssh_output', (data) => {
-        if (this.terminal) {
-          this.terminal.write(data.data)
+        if (this.terminal && data.data) {
+          try {
+            this.terminal.write(data.data)
+          } catch (e) {
+            console.error('Terminal write error:', e)
+          }
         }
       })
       
       this.socket.on('ssh_disconnected', () => {
+        console.log('SSH disconnected')
         this.connected = false
-        if (this.terminal) {
-          this.terminal.dispose()
-          this.terminal = null
-        }
+        this.connecting = false
       })
     },
     initTerminal() {
+      const terminalRef = this.$refs.terminalRef
+      
+      if (!terminalRef) {
+        console.error('Terminal ref not found')
+        return
+      }
+      
+      if (this.terminal) {
+        try {
+          this.terminal.dispose()
+        } catch (e) {}
+      }
+      
       this.terminal = new Terminal({
         cols: 120,
         rows: 40,
@@ -333,17 +405,17 @@ export default {
         theme: {
           background: '#1e1e1e',
           foreground: '#d4d4d4'
-        }
+        },
+        allowProposedApi: true
       })
       
       this.fitAddon = new FitAddon()
       this.terminal.loadAddon(this.fitAddon)
       
-      this.terminal.open(this.$refs.terminalRef)
-      this.fitAddon.fit()
+      this.terminal.open(terminalRef)
       
       this.terminal.onData((data) => {
-        if (this.socket) {
+        if (this.socket && this.connected) {
           this.socket.emit('ssh_input', { data })
         }
       })
@@ -360,23 +432,38 @@ export default {
       this.handleResize()
     },
     handleResize() {
-      if (this.fitAddon) {
-        this.fitAddon.fit()
+      if (this.fitAddon && this.connected) {
+        try {
+          this.fitAddon.fit()
+        } catch (e) {
+          console.error('Fit addon error:', e)
+        }
       }
     },
-    disconnect() {
+    handleDisconnect() {
+      this.connected = false
+      this.connecting = false
+      
       if (this.socket) {
-        this.socket.emit('ssh_disconnect')
-        setTimeout(() => {
-          this.socket.disconnect()
-          this.socket = null
-        }, 100)
+        try {
+          this.socket.emit('ssh_disconnect')
+        } catch (e) {}
       }
+      
+      if (this.terminal) {
+        try {
+          this.terminal.dispose()
+        } catch (e) {}
+        this.terminal = null
+      }
+      
+      this.fitAddon = null
     },
     goToKeys() {
       this.$router.push('/keys')
     },
     logout() {
+      this.cleanup()
       localStorage.removeItem('token')
       localStorage.removeItem('username')
       this.$router.push('/login')
@@ -540,9 +627,17 @@ export default {
   font-size: 14px;
 }
 
+.terminal-wrapper {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .terminal {
   flex: 1;
+  width: 100%;
+  height: 100%;
   padding: 10px;
-  overflow: hidden;
 }
 </style>
